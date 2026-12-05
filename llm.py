@@ -21,7 +21,14 @@ from geocode import (
     place_tokens,
 )
 from settings import settings
-from storage import event_for_post, find_candidates, get_event, get_post, haversine_m
+from storage import (
+    event_for_post,
+    find_candidates,
+    get_event,
+    get_post,
+    haversine_m,
+    nearby_active_events,
+)
 
 Kind = Literal[
     "fire", "traffic", "utilities", "weather", "crime", "health", "search", "other"
@@ -31,6 +38,25 @@ LocationKind = Literal[
     "address", "poi", "street", "district", "area", "city", "unknown"
 ]
 SUPPORT_THRESHOLDS = {"info": 0.70, "warning": 0.85, "danger": 0.95, "critical": 0.95}
+# (floor, cap) in meters: precision alone decides how much ground a marker may claim.
+RADIUS_POLICY = {
+    "address": (100, 150),
+    "poi": (200, 1500),
+    "street": (300, 800),
+    "district": (900, 1500),
+    "area": (1200, 2500),
+}
+# A matched extent larger than this is a territory, not a mappable place of that precision.
+MAX_EXTENT_M = {
+    "address": 2000,
+    "poi": 6000,
+    "street": 12000,
+    "district": 15000,
+    "area": 15000,
+}
+# A same-place post within this window is checked for being the same incident.
+DUPLICATE_RADIUS_M = 250
+DUPLICATE_WINDOW_H = 8
 KINDS = {
     "fire": "Пожар или дым",
     "traffic": "ДТП, перекрытие, транспортный сбой",
@@ -248,6 +274,16 @@ certainty of the report. Minimum display minutes: info 360, warning 720, danger/
 For unusable posts still return valid fields, using a brief neutral title/description and unknown location."""
 
 
+def reasoning_payload() -> dict | None:
+    """Provider-agnostic reasoning control; `off` stops reasoning tokens eating the budget."""
+    effort = settings.reasoning_effort
+    if effort in {"", "off", "none", "disabled", "false", "0"}:
+        return {"enabled": False}
+    if effort in {"minimal", "low", "medium", "high"}:
+        return {"effort": effort}
+    return None
+
+
 def draft(
     post: dict,
     existing: dict | None,
@@ -276,23 +312,34 @@ def draft(
         max_retries=0,
     )
     try:
-        response = client.chat.completions.create(
-            model=settings.text_model,
-            messages=[
-                {"role": "system", "content": system_prompt()},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            max_tokens=1600,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "incident_draft",
-                    "strict": True,
-                    "schema": EventDraft.model_json_schema(),
+        reasoning = reasoning_payload()
+        # A response truncated by the token budget leaves no valid draft; one retry with a
+        # larger budget keeps the post instead of dropping it into the retry queue.
+        budgets = [settings.text_max_tokens]
+        if settings.text_max_tokens < 4096:
+            budgets.append(4096)
+        response = None
+        for budget in budgets:
+            response = client.chat.completions.create(
+                model=settings.text_model,
+                messages=[
+                    {"role": "system", "content": system_prompt()},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                max_tokens=budget,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "incident_draft",
+                        "strict": True,
+                        "schema": EventDraft.model_json_schema(),
+                    },
                 },
-            },
-        )
-        content = response.choices[0].message.content
+                **({"extra_body": {"reasoning": reasoning}} if reasoning else {}),
+            )
+            content = response.choices[0].message.content
+            if content and response.choices[0].finish_reason != "length":
+                break
         result = EventDraft.model_validate_json(content or "")
     except APIStatusError as exc:
         error_type = (
@@ -401,18 +448,28 @@ def apply_geocoded_location(
         "city": "city",
     }[kind]
     radius = math.ceil(
-        max(
-            extent_radius,
-            {
-                "address": 100,
-                "poi": 250,
-                "street": 1000,
-                "district": 3500,
-                "area": 3500,
-            }[kind],
-        )
-        / max(confidence if confidence is not None else 1, 0.5)
+        min(max(extent_radius, RADIUS_POLICY[kind][0]), RADIUS_POLICY[kind][1])
     )
+    if confidence is not None and confidence < 0.5:
+        # Weak support may widen the circle, but never beyond the precision cap.
+        radius = min(math.ceil(radius * 1.25), RADIUS_POLICY[kind][1])
+    # Several mutually exclusive places are a different kind of uncertainty: the circle has
+    # to span them even though one precise marker cannot.
+    if candidate.get("ambiguous_area"):
+        radius = math.ceil(min(max(extent_radius, radius), 50000))
+    elif extent_radius > MAX_EXTENT_M[kind]:
+        # The geocoder matched a whole territory, not a place: no honest circle exists.
+        return decision.model_copy(
+            update={
+                "latitude": None,
+                "longitude": None,
+                "location_precision": "unknown",
+                "radius_m": None,
+                "location_source": None,
+                "location_confidence": None,
+                "reset_location": True,
+            }
+        )
     if radius > 50000:
         return decision.model_copy(
             update={
@@ -441,7 +498,12 @@ def apply_geocoded_location(
 def location_candidates(
     generated: EventDraft, post: dict, existing: dict | None
 ) -> list[dict]:
-    """Only a quoted incident-place clue can trigger geographic lookup."""
+    """A place may be looked up only when the post itself contains its words.
+
+    A verbatim quote is the strongest signal, but inflected or abbreviated wording used to
+    block the lookup entirely and left findable addresses off the map. The place words of the
+    query must still occur in the evidence the model was given.
+    """
 
     def normalized(text):
         return re.sub(r"\s+", " ", text.casefold().replace("ё", "е")).strip()
@@ -450,17 +512,19 @@ def location_candidates(
     sources = [post["text"]] + [
         item.get("text") or "" for item in (existing or {}).get("feed", [])
     ]
-    if (
-        not generated.location_query
-        or generated.location_kind in {"unknown", "city"}
-        or len(evidence) < 3
-        or not any(evidence in normalized(text) for text in sources)
-    ):
+    query = (generated.location_query or "").strip()
+    if not query or generated.location_kind in {"unknown", "city"}:
         return []
+    quoted = len(evidence) >= 3 and any(evidence in normalized(t) for t in sources)
+    words = place_tokens(query)
+    supported = bool(words) and words <= place_tokens(" ".join(sources))
+    if not quoted and not supported:
+        return []
+    items = geocode(query)
+    if not items and evidence:
+        items = geocode(evidence[:120])
     return [
-        item
-        for item in geocode(generated.location_query)
-        if item.get("precision") not in {"unknown", "city"}
+        item for item in items if item.get("precision") not in {"unknown", "city"}
     ]
 
 
@@ -664,7 +728,7 @@ def _decide(post: dict, audit: list[dict]) -> EventDecision:
     }
     target_id = association if association else None
     if not association:
-        candidates = find_candidates(post["text"], hours=168)
+        candidates = find_candidates(post["text"], hours=168, kind=triage["kind"]["choice"])
         if candidates:
             criteria = {
                 item[
@@ -842,4 +906,68 @@ def _decide(post: dict, audit: list[dict]) -> EventDecision:
             "location_resolution": location_resolution,
         },
     )
-    return apply_geocoded_location(decision, locations, selected, location_confidence)
+    decision = apply_geocoded_location(
+        decision, locations, selected, location_confidence
+    )
+    merged = duplicate_target(state, generated, decision, association, audit)
+    if merged:
+        decision = decision.model_copy(
+            update={
+                "action": "append",
+                "event_id": merged,
+                "reason": "Тот же случай, что у соседнего события в этом месте",
+            }
+        )
+    return decision
+
+
+def duplicate_target(
+    state: dict,
+    draft: EventDraft,
+    decision: EventDecision,
+    association: str | None,
+    audit: list[dict],
+) -> str | None:
+    """Collapse a new marker into an existing same-place incident.
+
+    The pre-synthesis candidate list only sees wording overlap, so a repost phrased differently
+    still became a second marker on the very same spot. Once coordinates are known, the
+    neighbourhood itself is the candidate list.
+    """
+    if decision.action != "create" or decision.latitude is None:
+        return None
+    close = nearby_active_events(
+        decision.latitude,
+        decision.longitude,
+        meters=DUPLICATE_RADIUS_M,
+        hours=DUPLICATE_WINDOW_H,
+        kind=decision.kind,
+        exclude=(association,) if association else (),
+    )
+    if not close:
+        return None
+    criteria = {
+        item["id"]: (
+            f"Событие: {item['title']} — {item.get('location_label') or 'место не указано'}; "
+            f"впервые сообщено {item.get('first_reported_at')}; {item.get('distance_m')} м отсюда"
+        )
+        for item in close
+    }
+    criteria["new"] = (
+        "Ни одно из этих событий не описывает тот же физический случай. "
+        "Совпадение улицы, категории или места недостаточно."
+    )
+    answer = jev(
+        {**state, "draft": draft.model_dump(), "candidates": close},
+        {
+            "incident": choice(
+                "Which candidate describes the SAME physical incident as draft? Choose new when the events differ (separate crash vs congestion, fire vs smoke report, different time or different site).",
+                criteria,
+            )
+        },
+        audit,
+    )["incident"]
+    picked = answer.get("choice")
+    if picked in criteria and picked != "new" and answer.get("probabilities", {}).get(picked, 0) >= 0.6:
+        return picked
+    return None

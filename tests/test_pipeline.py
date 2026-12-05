@@ -1,3 +1,4 @@
+import dataclasses
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -54,6 +55,7 @@ class DecisionTests(unittest.TestCase):
             ("get_post", self.post),
             ("event_for_post", None),
             ("find_candidates", []),
+            ("nearby_active_events", []),
         ]:
             mock = patch.object(llm, name, return_value=value).start()
             self.addCleanup(patch.stopall)
@@ -271,7 +273,7 @@ class DecisionTests(unittest.TestCase):
             0,
         )
         self.assertEqual(result.location_precision, "district")
-        self.assertEqual(result.radius_m, 3500)
+        self.assertEqual(result.radius_m, llm.RADIUS_POLICY["district"][0])
 
     def test_contextual_landmark_maps_below_old_exact_match_threshold(self):
         self.post["text"] = "Красные казармы, стоит разбитый каршеринг"
@@ -311,7 +313,8 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(result.location_precision, "district")
         self.assertEqual(result.latitude, 57.9934442)
         self.assertEqual(result.location_confidence, 0.86)
-        self.assertGreater(result.radius_m, 3500)
+        self.assertGreaterEqual(result.radius_m, llm.RADIUS_POLICY["district"][0])
+        self.assertLessEqual(result.radius_m, llm.RADIUS_POLICY["district"][1])
         self.assertFalse(result.reset_location)
 
     def test_city_only_arrest_never_looks_up_city_or_foreign_street(self):
@@ -424,11 +427,211 @@ class DecisionTests(unittest.TestCase):
             0.75,
         )
         self.assertEqual(result.location_precision, "street")
-        self.assertGreater(result.radius_m, 1000)
+        self.assertGreaterEqual(result.radius_m, llm.RADIUS_POLICY["street"][0])
+        self.assertLessEqual(result.radius_m, llm.RADIUS_POLICY["street"][1])
         result = llm.apply_geocoded_location(
             llm.EventDecision(action="create", location_kind="city"), [place], 0, 0.99
         )
         self.assertIsNone(result.latitude)
+
+
+class DraftBudgetTests(unittest.TestCase):
+    """Reasoning tokens must not eat the JSON budget and lose the post."""
+
+    post = {
+        "id": 1,
+        "revision": 1,
+        "parent_post_id": None,
+        "source_name": "Тест",
+        "posted_at": "2026-12-05T09:00:00+00:00",
+        "text": "На Карпинского 76 горит ларёк",
+    }
+    valid = (
+        '{"usable": true, "kind": "fire", "severity": "warning", '
+        '"title": "Горит ларёк", "description": "Источник сообщает о пожаре", '
+        '"location_query": "Карпинского 76", "location_kind": "address", '
+        '"location_evidence": "Карпинского 76", "display_minutes": 720}'
+    )
+
+    def fake_client(self, replies, calls):
+        class Completions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                content, finish = replies[min(len(calls), len(replies)) - 1]
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(content=content), finish_reason=finish
+                        )
+                    ],
+                    usage=SimpleNamespace(
+                        model_dump=lambda: {"prompt_tokens": 10, "completion_tokens": 5}
+                    ),
+                    model="test/model",
+                )
+
+        return SimpleNamespace(
+            chat=SimpleNamespace(completions=Completions()), close=lambda: None
+        )
+
+    def run_draft(self, replies, reasoning="off"):
+        calls = []
+        with (
+            patch.object(llm, "OpenAI", return_value=self.fake_client(replies, calls)),
+            patch.object(
+                llm, "settings", dataclasses.replace(llm.settings, reasoning_effort=reasoning)
+            ),
+        ):
+            result, audit = llm.draft(self.post, None, {})
+        return result, audit, calls
+
+    def test_truncated_response_is_retried_with_a_larger_budget(self):
+        result, _, calls = self.run_draft([("", "length"), (self.valid, "stop")])
+        self.assertEqual(result.kind, "fire")
+        self.assertEqual(len(calls), 2)
+        self.assertGreater(calls[1]["max_tokens"], calls[0]["max_tokens"])
+
+    def test_reasoning_is_disabled_by_default_payload(self):
+        _, _, calls = self.run_draft([(self.valid, "stop")])
+        self.assertEqual(calls[0]["extra_body"], {"reasoning": {"enabled": False}})
+
+    def test_explicit_reasoning_level_is_forwarded(self):
+        _, _, calls = self.run_draft([(self.valid, "stop")], reasoning="low")
+        self.assertEqual(calls[0]["extra_body"], {"reasoning": {"effort": "low"}})
+
+
+class LocationEvidenceTests(unittest.TestCase):
+    place = {
+        "label": "Карпинского улица, Пермь",
+        "latitude": 57.97,
+        "longitude": 56.21,
+        "precision": "street",
+        "source": "test",
+    }
+
+    def generated(self, query, evidence, kind="address"):
+        return llm.EventDraft(
+            usable=True,
+            kind="fire",
+            severity="warning",
+            title="Горит ларёк",
+            description="Источник сообщает о пожаре",
+            location_query=query,
+            location_kind=kind,
+            location_evidence=evidence,
+            display_minutes=720,
+        )
+
+    def test_inflected_place_words_still_trigger_the_lookup(self):
+        post = {"text": "На Карпинского 76 снова торгуют алкоголем", "feed": []}
+        draft = self.generated("Карпинского, 76", "у ларька на Карпинского")
+        with patch.object(llm, "geocode", return_value=[dict(self.place)]) as lookup:
+            self.assertTrue(llm.location_candidates(draft, post, None))
+        lookup.assert_called_once()
+
+    def test_invented_place_is_never_looked_up(self):
+        post = {"text": "В Соликамске задержали мужчину", "feed": []}
+        draft = self.generated("Ленина, 5", "около дома на Ленина 5")
+        with patch.object(llm, "geocode") as lookup:
+            self.assertEqual(llm.location_candidates(draft, post, None), [])
+        lookup.assert_not_called()
+
+    def test_city_only_clue_is_not_looked_up(self):
+        post = {"text": "В Перми ищут школьницу", "feed": []}
+        draft = self.generated("Пермь", "В Перми", kind="city")
+        with patch.object(llm, "geocode") as lookup:
+            self.assertEqual(llm.location_candidates(draft, post, None), [])
+        lookup.assert_not_called()
+
+
+class DuplicateMergeTests(unittest.TestCase):
+    state = {
+        "city": "Пермь",
+        "source_name": "ЧП Пермь",
+        "posted_at": "2026-12-05T09:00:00+00:00",
+        "source_text": "Громкие хлопки в районе Заостровки",
+    }
+    draft = llm.EventDraft(
+        usable=True,
+        kind="other",
+        severity="info",
+        title="Громкие хлопки в Заостровке",
+        description="Жители сообщают о хлопках",
+        location_query="Заостровка",
+        location_kind="district",
+        location_evidence="в районе Заостровки",
+        display_minutes=360,
+    )
+    neighbour = {
+        "id": "event-1",
+        "title": "Три хлопка в Заостровке",
+        "location_label": "Заостровка, Пермь",
+        "first_reported_at": "2026-12-05T08:30:00+00:00",
+        "distance_m": 42,
+    }
+    answer = {
+        "incident": {
+            "type": "choice",
+            "choice": "event-1",
+            "confidence": 0.8,
+            "probabilities": {"event-1": 0.72, "new": 0.28},
+        }
+    }
+
+    def decision(self, **extra):
+        base = {
+            "action": "create",
+            "kind": "other",
+            "severity": "info",
+            "title": "Громкие хлопки в Заостровке",
+            "description": "Жители сообщают о хлопках",
+            "latitude": 58.01,
+            "longitude": 56.24,
+            "location_precision": "district",
+            "radius_m": 900,
+        }
+        base.update(extra)
+        return llm.EventDecision(**base)
+
+    def test_nearby_same_kind_incident_is_merged(self):
+        with (
+            patch.object(llm, "nearby_active_events", return_value=[self.neighbour]) as near,
+            patch.object(llm, "jev", return_value=self.answer) as asked,
+        ):
+            self.assertEqual(
+                llm.duplicate_target(self.state, self.draft, self.decision(), None, []),
+                "event-1",
+            )
+        near.assert_called_once()
+        self.assertEqual(asked.call_count, 1)
+
+    def test_different_incident_is_not_merged(self):
+        answer = {
+            "incident": {
+                "type": "choice",
+                "choice": "new",
+                "confidence": 0.9,
+                "probabilities": {"event-1": 0.05, "new": 0.95},
+            }
+        }
+        with (
+            patch.object(llm, "nearby_active_events", return_value=[self.neighbour]),
+            patch.object(llm, "jev", return_value=answer),
+        ):
+            self.assertIsNone(
+                llm.duplicate_target(self.state, self.draft, self.decision(), None, [])
+            )
+
+    def test_unlocated_or_append_decisions_skip_the_duplicate_check(self):
+        for decision in (
+            self.decision(latitude=None, longitude=None),
+            self.decision(action="append", event_id="event-1"),
+        ):
+            with patch.object(llm, "nearby_active_events") as near:
+                self.assertIsNone(
+                    llm.duplicate_target(self.state, self.draft, decision, None, [])
+                )
+            near.assert_not_called()
 
 
 class PipelineRevisionTests(unittest.TestCase):

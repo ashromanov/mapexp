@@ -17,7 +17,8 @@ service. GitHub Pages does not run the backend.
 | Persistent root | `/srv/mapexp` |
 | Reverse proxy | Caddy, `/etc/caddy/mapexp.caddy` → `127.0.0.1:8010` |
 | Text model, `OPENROUTER_MODEL` | `deepseek/deepseek-v4.1-flash-1017` |
-| Decision model, `JEV_MODEL` | `perplexity/pplx-decider-v1.2` (historical variable name) |
+| Decision model, `JEV_MODEL` | `liquid/d1-ultra` (historical variable name) |
+| Synthesis reasoning, `OPENROUTER_REASONING` | `off`; reasoning tokens otherwise consume the JSON budget and the post is retried forever |
 | City | Пермь; `Asia/Yekaterinburg`; center `58.0105, 56.2502`, zoom `11` |
 | Sources | `chp_59_perm`, `chp_159_59`; authoritative list in `/srv/mapexp/sources.json` |
 | Collection | One worker, `--watch --recent-hours 168`, polling every 30 seconds |

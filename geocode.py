@@ -67,6 +67,29 @@ _STOP_WORDS = _STREET_TYPES | {
     "город",
     "дом",
     "д",
+    "деревня",
+    "деревни",
+    "деревне",
+    "деревню",
+    "поселок",
+    "посёлок",
+    "поселка",
+    "посёлка",
+    "село",
+    "села",
+    "пгт",
+    "снт",
+    "днп",
+    "трасса",
+    "трассы",
+    "трассе",
+    "км",
+    "километр",
+    "километре",
+    "километров",
+    "микрорайон",
+    "микрорайоне",
+    "мкр",
     "около",
     "возле",
     "рядом",
@@ -118,10 +141,37 @@ def normalize_house(value: str) -> str:
     return re.sub(r"\s+", "", value)
 
 
+_PLACE_TYPE_EXPECTATION = {
+    "деревня": {"district", "area", "city"},
+    "поселок": {"district", "area", "city"},
+    "село": {"district", "area", "city"},
+    "пгт": {"district", "area", "city"},
+    "микрорайон": {"district", "area"},
+    "трасса": {"street", "area"},
+    "жилой комплекс": {"poi", "district", "address"},
+    "торговый центр": {"poi", "address"},
+    "бизнес-центр": {"poi", "address"},
+}
+
+
+def type_conflict(query: str, candidate: dict) -> bool:
+    """A settlement or a compound object is not a street that happens to share its name."""
+    precision = candidate.get("precision")
+    if not precision:
+        return False
+    text = query.casefold()
+    return any(
+        re.search(rf"\b{re.escape(marker)}", text) and precision not in allowed
+        for marker, allowed in _PLACE_TYPE_EXPECTATION.items()
+    )
+
+
 def address_matches(query: str, candidate: dict) -> bool:
     """Compare complete house identifiers, street and city, not substring numbers."""
     house = house_number(query)
     if not house or candidate.get("precision") != "address":
+        return False
+    if type_conflict(query, candidate):
         return False
     address = candidate.get("address") or {}
     label = candidate.get("label", "")
@@ -158,7 +208,9 @@ def place_match_score(query: str, candidate: dict) -> float:
     if not tokens:
         return 0.0
     matched = len(tokens & place_tokens(candidate.get("label", ""))) / len(tokens)
-    return matched * (0.8 if house_number(query) else 1.0)
+    score = matched * (0.8 if house_number(query) else 1.0)
+    # "деревня Лунная" is not "Лунная улица" inside the city.
+    return score * 0.3 if type_conflict(query, candidate) else score
 
 
 def _sufficient_match(query: str, results: list[dict]) -> bool:
@@ -176,6 +228,73 @@ def _query_variants(query: str) -> tuple[str, ...]:
         rf"(?:,\s*)?{re.escape(CITY_NAME)}$", "", query, flags=re.IGNORECASE
     ).strip(" ,")
     return tuple(dict.fromkeys(x for x in [query, plain] if x))
+
+
+_POI_PREFIX = re.compile(
+    r"^(?:торгово-развлекательный центр|торговый центр|жилой комплекс|бизнес-центр"
+    r"|деловой центр|трк|трц|тц|жк|бц)\s+",
+    re.IGNORECASE,
+)
+_INTERSECTION_HINT = re.compile(r"перекр[её]ст\w*|пересечени\w*", re.IGNORECASE)
+_INTERSECTION_JOIN = re.compile(r"\s*(?:—|–|/|\bи\b)\s*", re.IGNORECASE)
+
+
+def _intersection_parts(query: str) -> tuple[str, ...]:
+    """Split an intersection clue into searchable street parts."""
+    if not _INTERSECTION_HINT.search(query):
+        return ()
+    text = _INTERSECTION_HINT.sub(" ", query)
+    text = re.sub(r"\bулиц[аыуе]?\b|\bул\.?\b", " ", text, flags=re.IGNORECASE)
+    text = " ".join(text.split()).strip(" ,.")
+    parts = [part.strip(" ,.") for part in _INTERSECTION_JOIN.split(text)]
+    parts = [part for part in parts if place_tokens(part)]
+    return tuple(parts[:2]) if len(parts) >= 2 else ()
+
+
+def _collect(query: str) -> list[dict]:
+    """Provider waterfall for one already-normalized query."""
+    results: list[dict] = []
+    for provider in [_photon, _nominatim, _open_meteo]:
+        for variant in _query_variants(query):
+            results.extend(provider(variant))
+            if _sufficient_match(query, results):
+                break
+        if _sufficient_match(query, results):
+            break
+    return results
+
+
+def _intersection_candidate(parts: tuple[str, ...]) -> dict | None:
+    """Two street lookups give one intersection point when both resolve close to each other."""
+    points = []
+    for part in parts:
+        found = [
+            item
+            for item in _collect(f"{part}, {CITY_NAME}")
+            if item.get("precision") not in {"unknown", "city", "district", "area"}
+        ]
+        if not found:
+            return None
+        points.append(found[0])
+    first, second = points[0], points[1]
+    distance = haversine_m(
+        first["latitude"],
+        first["longitude"],
+        second["latitude"],
+        second["longitude"],
+    )
+    if distance > 4000:
+        return None
+    middle_lat = (first["latitude"] + second["latitude"]) / 2
+    middle_lon = (first["longitude"] + second["longitude"]) / 2
+    return _candidate(
+        f"перекрёсток {parts[0]} / {parts[1]}",
+        middle_lat,
+        middle_lon,
+        "poi",
+        "Intersection/OpenStreetMap",
+        radius_m=math.ceil(distance / 2) + 120,
+    )
 
 
 def _request_json(url: str, params: dict) -> dict | list | None:
@@ -485,7 +604,7 @@ def geocode(query: str, path=None) -> list[dict]:
     if not query:
         return []
     path = path or settings.database
-    key = f"v8:{CITY_LAT}:{CITY_LON}:{query}"
+    key = f"v9:{CITY_LAT}:{CITY_LON}:{query}"
     with connect(path) as conn:
         cached = conn.execute(
             "SELECT result_json,created_at FROM geocode_cache WHERE query=?", (key,)
@@ -499,14 +618,18 @@ def geocode(query: str, path=None) -> list[dict]:
                 return items
         except (ValueError, TypeError):
             pass
-    results = []
-    for provider in [_photon, _nominatim, _open_meteo]:
-        for variant in _query_variants(query):
-            results.extend(provider(variant))
-            if _sufficient_match(query, results):
-                break
-        if _sufficient_match(query, results):
-            break
+    results = _collect(query)
+    # "ТЦ Карнавал" is often absent from OSM, while the bare name still resolves.
+    stripped = _POI_PREFIX.sub("", query).strip(" ,.")
+    if stripped and stripped != query and not _sufficient_match(query, results):
+        results.extend(_collect(stripped))
+    # An intersection clue has no single OSM object: resolve the two streets instead.
+    if not _sufficient_match(query, results) or _INTERSECTION_HINT.search(query):
+        parts = _intersection_parts(query)
+        if parts:
+            cross = _intersection_candidate(parts)
+            if cross:
+                results.insert(0, cross)
     # Sort before limiting so a good fallback cannot be displaced by weak first-provider results.
     results.sort(key=lambda item: place_match_score(query, item), reverse=True)
     results = _dedupe(results)

@@ -54,6 +54,16 @@ class Settings:
     text_model: str = field(
         default_factory=lambda: os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017")
     )
+    # Chat models bill reasoning tokens as completion output; on a strict JSON schema the
+    # whole budget can be consumed before any content is emitted (finish_reason=length).
+    reasoning_effort: str = field(
+        default_factory=lambda: (os.getenv("OPENROUTER_REASONING", "off") or "off")
+        .strip()
+        .lower()
+    )
+    text_max_tokens: int = field(
+        default_factory=lambda: int(os.getenv("OPENROUTER_MAX_TOKENS", "1600"))
+    )
     decision_model: str = field(
         default_factory=lambda: os.getenv("JEV_MODEL", "perplexity/pplx-decider-v1.2")
     )

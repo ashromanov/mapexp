@@ -425,6 +425,7 @@ def find_candidates(
     longitude: float | str | None = None,
     hours: int = 72,
     path: Path | str = DB_PATH,
+    kind: str | None = None,
 ) -> list[dict[str, Any]]:
     since = (datetime.now(UTC) - timedelta(hours=min(max(hours, 1), 168))).isoformat()
     tokens = re.findall(r"[^\W_]{3,}", text.lower(), re.UNICODE)[:12]
@@ -438,7 +439,17 @@ def find_candidates(
             if query
             else []
         )
-    results = [dict(row) for row in rows]
+        found = [dict(row) for row in rows]
+        if kind:
+            # Paraphrased reposts share a place and category but hardly any words with the
+            # indexing text; without this fallback they were never compared at all.
+            recent = conn.execute(
+                "SELECT * FROM events WHERE status='active' AND expires_at>? AND last_confirmed_at>=? AND kind=? ORDER BY last_confirmed_at DESC LIMIT 6",
+                (now(), since, kind),
+            ).fetchall()
+            seen = {item["id"] for item in found}
+            found += [dict(row) for row in recent if row["id"] not in seen]
+    results = found[:10]
     for item in results:
         item["distance_m"] = None
         try:
@@ -458,6 +469,42 @@ def find_candidates(
         except (ValueError, TypeError):
             pass
     return results
+
+
+def nearby_active_events(
+    latitude: float,
+    longitude: float,
+    meters: float = 250,
+    hours: int = 8,
+    kind: str | None = None,
+    exclude: tuple[str, ...] = (),
+    limit: int = 3,
+    path: Path | str = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Active events close in space and time — the only sane duplicate candidates."""
+    since = (datetime.now(UTC) - timedelta(hours=min(max(hours, 1), 48))).isoformat()
+    with connect(path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM events WHERE status='active' AND expires_at>? AND last_confirmed_at>=? AND latitude IS NOT NULL AND longitude IS NOT NULL",
+            (now(), since),
+        ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        if item["id"] in exclude or (kind and item.get("kind") != kind):
+            continue
+        try:
+            distance = haversine_m(
+                float(latitude), float(longitude), float(item["latitude"]), float(item["longitude"])
+            )
+        except (TypeError, ValueError):
+            continue
+        if distance > meters:
+            continue
+        item["distance_m"] = round(distance)
+        result.append(item)
+    result.sort(key=lambda item: item["distance_m"])
+    return result[:limit]
 
 
 def apply_decision(

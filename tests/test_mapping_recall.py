@@ -194,7 +194,8 @@ class MappingRecallTests(unittest.TestCase):
                 confidence,
             )
             self.assertNotEqual(result.location_precision, "exact")
-            self.assertGreaterEqual(result.radius_m, 2000)
+            self.assertGreaterEqual(result.radius_m, llm.RADIUS_POLICY[precision][0])
+            self.assertLessEqual(result.radius_m, llm.RADIUS_POLICY[precision][1])
 
     def test_missing_geometry_or_unrelated_name_does_not_invent_coordinates(self):
         self.assertEqual(
