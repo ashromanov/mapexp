@@ -56,6 +56,59 @@ class StorageTests(unittest.TestCase):
         eid = storage.apply_decision(pid, self.decision(), self.db, expected_revision=1)
         return pid, eid
 
+    def test_merge_folds_duplicate_event_into_the_survivor(self):
+        keep_pid, keep_id = self.event()
+        later = storage.save_post(self.post(message=2, text="Горит тот же дом"), self.db)[0]
+        drop_id = storage.apply_decision(
+            later, self.decision(title="Пожар во дворе"), self.db, expected_revision=1
+        )
+        self.assertNotEqual(keep_id, drop_id)
+        result = storage.merge_events(keep_id, drop_id, self.db)
+        self.assertEqual(result["posts_moved"], 1)
+        self.assertEqual(result["decisions_moved"], 1)
+        self.assertEqual([item["id"] for item in storage.list_events(self.db)], [keep_id])
+        conn = storage.connect(self.db)
+        self.assertEqual(
+            conn.execute(
+                "SELECT role FROM event_posts WHERE event_id=? AND post_id=?",
+                (keep_id, later),
+            ).fetchone()[0],
+            "update",
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT count(*) FROM event_search WHERE event_id=?", (keep_id,)
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_merge_inherits_location_only_when_the_survivor_has_none(self):
+        keep_pid, keep_id = self.event()
+        conn = storage.connect(self.db)
+        conn.execute(
+            "UPDATE events SET latitude=NULL,longitude=NULL,radius_m=NULL,location_precision='unknown',location_label=NULL,location_query=NULL WHERE id=?",
+            (keep_id,),
+        )
+        conn.commit()
+        later = storage.save_post(self.post(message=3), self.db)[0]
+        drop_id = storage.apply_decision(later, self.decision(), self.db, expected_revision=1)
+        result = storage.merge_events(keep_id, drop_id, self.db)
+        self.assertTrue(result["location_inherited"])
+        event = storage.get_event(keep_id, path=self.db)
+        self.assertEqual(event["latitude"], 58.0)
+
+    def test_merge_refuses_different_kinds_and_itself(self):
+        keep_pid, keep_id = self.event()
+        with self.assertRaises(ValueError):
+            storage.merge_events(keep_id, keep_id, self.db)
+        later = storage.save_post(self.post(message=4), self.db)[0]
+        drop_id = storage.apply_decision(
+            later, self.decision(kind="traffic"), self.db, expected_revision=1
+        )
+        with self.assertRaises(ValueError):
+            storage.merge_events(keep_id, drop_id, self.db)
+        self.assertEqual(len(storage.list_events(self.db)), 2)
+
     def test_duplicate_raw_edit_and_older_edit(self):
         pid, changed = storage.save_post(self.post(), self.db)
         self.assertTrue(changed)

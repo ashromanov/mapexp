@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock \
     && groupadd --gid 1000 mapexp \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin mapexp
 COPY *.py ./
+COPY tools/ ./tools/
 COPY static/ ./static/
 COPY deploy/ ./deploy/
 ARG VCS_REF=development

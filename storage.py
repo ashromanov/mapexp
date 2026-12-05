@@ -742,6 +742,94 @@ def apply_decision(
         return event_id
 
 
+def merge_events(keep_id: str, drop_id: str, path: Path | str = DB_PATH) -> dict[str, Any]:
+    """Fold a duplicate event into the surviving one.
+
+    Evidence, decisions and the newer lifetime move to `keep_id`; `drop_id` disappears.
+    The survivor keeps its own prose and location unless it had none.
+    """
+    if keep_id == drop_id:
+        raise ValueError("Cannot merge an event into itself")
+    location_fields = (
+        "location_label",
+        "location_precision",
+        "latitude",
+        "longitude",
+        "radius_m",
+        "location_query",
+        "location_provider",
+        "location_confidence",
+    )
+    with connect(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        keep = conn.execute("SELECT * FROM events WHERE id=?", (keep_id,)).fetchone()
+        drop = conn.execute("SELECT * FROM events WHERE id=?", (drop_id,)).fetchone()
+        if not keep or not drop:
+            raise ValueError("Unknown event")
+        if keep["kind"] != drop["kind"]:
+            raise ValueError("Events of different kinds are never merged")
+        moved = 0
+        for row in conn.execute(
+            "SELECT * FROM event_posts WHERE event_id=?", (drop_id,)
+        ).fetchall():
+            exists = conn.execute(
+                "SELECT 1 FROM event_posts WHERE event_id=? AND post_id=?",
+                (keep_id, row["post_id"]),
+            ).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                "INSERT INTO event_posts(event_id,post_id,role,created_at,accepted_text,accepted_raw_json,accepted_revision) VALUES (?,?,?,?,?,?,?)",
+                (
+                    keep_id,
+                    row["post_id"],
+                    "update" if row["role"] == "initial" else row["role"],
+                    row["created_at"],
+                    row["accepted_text"],
+                    row["accepted_raw_json"],
+                    row["accepted_revision"],
+                ),
+            )
+            moved += 1
+        decisions = conn.execute(
+            "UPDATE decisions SET event_id=? WHERE event_id=?", (keep_id, drop_id)
+        ).rowcount
+        confirmed = max(keep["last_confirmed_at"], drop["last_confirmed_at"])
+        expires = max(keep["expires_at"], drop["expires_at"])
+        stamp = now()
+        conn.execute(
+            "UPDATE events SET last_confirmed_at=?,expires_at=?,status=?,updated_at=?,revision=revision+1 WHERE id=?",
+            (
+                confirmed,
+                expires,
+                "active" if expires > stamp else keep["status"],
+                stamp,
+                keep_id,
+            ),
+        )
+        inherited = False
+        if keep["latitude"] is None and drop["latitude"] is not None:
+            conn.execute(
+                "UPDATE events SET location_label=?,location_precision=?,latitude=?,longitude=?,radius_m=?,location_query=?,location_provider=?,location_confidence=? WHERE id=?",
+                (*(drop[field] for field in location_fields), keep_id),
+            )
+            inherited = True
+        conn.execute("DELETE FROM events WHERE id=?", (drop_id,))
+        for event_id in (keep_id, drop_id):
+            conn.execute("DELETE FROM event_search WHERE event_id=?", (event_id,))
+        conn.execute(
+            "INSERT INTO event_search SELECT id,title || ' ' || description || ' ' || COALESCE(location_label,'') FROM events WHERE id=?",
+            (keep_id,),
+        )
+    return {
+        "keep": keep_id,
+        "drop": drop_id,
+        "posts_moved": moved,
+        "decisions_moved": decisions,
+        "location_inherited": inherited,
+    }
+
+
 def attach_comment(
     parent_post_id: int, comment_post_id: int, path: Path | str = DB_PATH
 ) -> None:
